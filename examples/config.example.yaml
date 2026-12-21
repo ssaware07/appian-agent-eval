@@ -1,0 +1,50 @@
+# Copy to config.yaml (git-ignored). Secrets come from environment variables, never this file.
+
+mcp:
+  url: https://YOUR-SITE.appiancloud.com/mcp
+  api_key: ${APPIAN_MCP_KEY}            # service account API key (Admin Console > Web API Authentication)
+
+  # Argument names as the Appian MCP Server's own schemas give them (26.12, checked with
+  #   appian-agent-eval discover -c config.yaml
+  # ). Re-run discover after an Appian upgrade in case they change.
+  invoke_tool: appian_invoke_agent
+  invoke_args:                          # required: agentUuid, message, reasoning; optional: inputs
+    agentUuid: "{agent_uuid}"
+    message: "{message}"
+    reasoning: "Automated read-only regression test (appian-agent-eval)"
+  status_tool: appian_get_agent_status
+  status_args:                          # required: agentRunId, reasoning
+    agentRunId: "{run_id}"
+    reasoning: "Poll for completion of an automated read-only test run"
+  run_id_key: agentRunId                # invoke returns {"agentRunId": ..., "status": "PENDING"}
+  status_key: status                    # status returns PENDING / RUNNING / COMPLETED
+  reply_path: response.ui               # the agent's "ui" output variable; use response.<your output variable>
+  pass_inputs: false                    # spike: inputs did not reach the agent via MCP
+  timeout_s: 180
+
+ui:
+  url: https://YOUR-SITE.appiancloud.com/suite/sites/YOUR-SITE/page/YOUR-CHAT-PAGE
+  storage_state: .auth/appian.json      # created by: appian-agent-eval login -c config.yaml
+  headless: true
+  wait_until: domcontentloaded          # page load wait; avoid "networkidle" (chat pages never go idle)
+  login_timeout_s: 300                  # how long `login` waits for you to sign in
+  timeout_s: 180
+  settle_ms: 3000                       # reply counts as finished after 3s with no change
+  screenshots_dir: eval-results/screens
+  selectors:                            # adjust if your page differs
+    input: "textarea"
+    send: null                          # null = press Enter
+    stop: "button:has-text('Stop')"
+    container: "body"                   # narrow to the chat region for cleaner replies
+    new_chat: null                      # null = reload page for each conversation
+
+# Used by judge checks and `generate`. Pick one provider.
+judge:
+  provider: anthropic                   # anthropic (needs ANTHROPIC_API_KEY) | bedrock (AWS credentials)
+  model: claude-sonnet-5-5              # anthropic: an Anthropic model name
+  threshold: 4                          # 1-5 score needed to pass
+  # For Amazon Bedrock (pip install -e ".[bedrock]"), instead:
+  # provider: bedrock
+  # model: YOUR-BEDROCK-MODEL-OR-INFERENCE-PROFILE-ID   # required on bedrock, no default
+  # aws_region: YOUR-AWS-REGION         # optional; else AWS_REGION / your AWS config
+  # aws_profile: YOUR-AWS-PROFILE       # optional; else AWS_PROFILE / the default credential chain

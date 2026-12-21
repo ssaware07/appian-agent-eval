@@ -1,0 +1,18 @@
+config.yaml
+config.local*.yaml
+.env
+.auth/
+eval-results/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.certs/
+.venv/
+tests-local/
+_scratch/
+*.csv
+*FINDINGS*.md
+
+# Local-only helper scripts (machine-specific paths and certificates)
+eval.ps1
+login.ps1

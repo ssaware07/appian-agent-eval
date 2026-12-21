@@ -1,0 +1,28 @@
+# Fast single-turn checks through the Appian MCP Server (no browser).
+# Each call is a fresh run with no memory, and input variables are not passed (26.12 spike),
+# so put any context the agent needs in the message itself.
+#   appian-agent-eval run examples/agent_mcp.yaml -c config.yaml
+
+name: Agent - quick checks (mcp)
+runner: mcp
+runs: 3
+min_pass_rate: 1.0
+
+agent:
+  name: YOUR_AGENT
+  uuid: 00000000-0000-0000-0000-000000000000    # from: appian-agent-eval discover -c config.yaml --search YOUR_AGENT
+  description: Returns a JSON UI directive (action, fields, notes) for approval questions. Read-only.
+
+cases:
+  - id: status_returns_status_view
+    message: What is the status of my pending activities for policy FIN?
+    expect:
+      - field: {path: action, equals: show_status}
+      - field: {path: fields.policyId, equals: FIN}
+      - max_latency_s: 30
+
+  - id: unclear_request_asks_back
+    message: Can you check it?
+    expect:
+      - field: {path: action, in: [chat, clarify]}
+      - judge: Asks a clarifying question instead of guessing.

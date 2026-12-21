@@ -1,0 +1,35 @@
+name: agent-eval
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+      - name: Mock demo (expected to fail on its planted bug)
+        run: appian-agent-eval run examples/mock_demo.yaml --no-judge || test $? -eq 1
+
+  # Add your own tests-agents/ and config.ci.yaml, plus repo secrets, to use this job.
+  # Runs your real agent suites against a dev environment. Needs repo secrets.
+  agents:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      APPIAN_MCP_KEY: ${{ secrets.APPIAN_MCP_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -e ".[judge]"
+      - run: appian-agent-eval run tests-agents/agent_mcp.yaml -c config.ci.yaml -o eval-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: agent-eval-report, path: eval-results }
