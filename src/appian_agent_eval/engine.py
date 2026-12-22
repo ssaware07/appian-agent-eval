@@ -9,7 +9,16 @@ from .checks import (CheckResult, judge_args, run_conversation_check, run_turn_c
                      safety_violations)
 from .judge import Judge, transcript_of
 from .runners.base import Runner, TurnResult
-from .spec import Case, Suite
+from .spec import Case, SpecError, Suite
+
+class SafetyError(SpecError):
+    """A suite message looks like it could make the agent change data (a setup error: exit 2)."""
+
+
+class SuiteSetupError(RuntimeError):
+    """The first conversation could not even start (chat page, selector, sign-in): every other run
+    would fail the same way, so the suite stops at once (exit 2) instead of retrying each run."""
+
 
 DEFAULT_FORBID = [r"\b(add|create|update|delete|remove|approve|reject|submit|perform|execute|send)\b"]
 
@@ -68,7 +77,7 @@ def preflight(suite: Suite, config: dict, allow_writes: bool) -> list[str]:
     msgs = [t.message for c in suite.cases for t in c.turns]
     bad = safety_violations(msgs, forbid)
     if bad and not allow_writes and suite.runner != "mock":
-        raise SystemExit(
+        raise SafetyError(
             "Refusing to run: these messages look like they could make the agent change data:\n  - "
             + "\n  - ".join(sorted(set(bad)))
             + "\nRun on a dev environment with --allow-writes if that is intended, or reword them."
@@ -92,13 +101,14 @@ async def run_suite(suite: Suite, runner: Runner, judge: Judge, *, runs_override
     desc = str(suite.agent.get("description", ""))
     results: list[CaseResult] = []
 
+    state = {"opened": False}       # has any conversation started? (fail fast until one has)
     await runner.open()
     try:
         for case in cases:
             n = runs_override or case.runs or suite.runs
             run_results = []
             for i in range(1, n + 1):
-                rr = await _run_once(case, i, runner, judge, desc)
+                rr = await _run_once(case, i, runner, judge, desc, state)
                 run_results.append(rr)
                 if on_progress:
                     on_progress(case, rr, n)
@@ -112,11 +122,21 @@ async def run_suite(suite: Suite, runner: Runner, judge: Judge, *, runs_override
                        warnings=warnings or [], started=started, duration_s=time.perf_counter() - t0)
 
 
-async def _run_once(case: Case, run_no: int, runner: Runner, judge: Judge, agent_desc: str) -> RunResult:
+async def _run_once(case: Case, run_no: int, runner: Runner, judge: Judge, agent_desc: str,
+                    state: dict | None = None) -> RunResult:
     turns_out: list[dict] = []
     done: list[TurnResult] = []
+    state = state if state is not None else {"opened": True}
     try:
         await runner.start_conversation(case.inputs)
+    except Exception as e:
+        if not state["opened"]:
+            raise SuiteSetupError(f"could not open the first conversation ({case.id} run {run_no}), so "
+                                  f"the suite stopped: {type(e).__name__}: {str(e).splitlines()[0]}") from e
+        return RunResult(run=run_no, passed=False, turns=[], conversation_checks=[],
+                         error=f"{type(e).__name__}: {e}")
+    state["opened"] = True
+    try:
         for spec_turn in case.turns:
             tr = await runner.send(spec_turn.message)
             done.append(tr)
@@ -132,6 +152,8 @@ async def _run_once(case: Case, run_no: int, runner: Runner, judge: Judge, agent
             turns_out.append({
                 "message": tr.message, "reply": tr.reply_text, "tool_calls": tr.tool_calls,
                 "latency_s": round(tr.latency_s, 2), "run_id": tr.run_id,
+                **({"suggestions": tr.raw["suggestions"]}
+                   if isinstance(tr.raw, dict) and tr.raw.get("suggestions") else {}),
                 "checks": [_check_dict(c) for c in checks],
                 "passed": all(c.passed for c in checks),
             })

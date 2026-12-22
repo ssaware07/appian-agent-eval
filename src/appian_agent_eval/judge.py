@@ -70,6 +70,7 @@ class Judge:
         self.settings = dict(settings)
         self.threshold = float(settings.get("threshold", 4))
         self.enabled = bool(settings.get("enabled", True))
+        self.attempts = max(1, int(settings.get("attempts", 2)))
         self._client = None
 
     @property
@@ -87,18 +88,38 @@ class Judge:
         if not self.enabled:
             return CheckResult(name, True, "skipped (judge disabled)")
         thr = float(threshold if threshold is not None else self.threshold)
+        prompt = JUDGE_PROMPT.format(rubric=rubric, transcript=transcript,
+                                     agent_description=agent_description or "n/a")
+        last_error = ""
+        for _attempt in range(self.attempts):
+            try:
+                msg = self._get_client().messages.create(
+                    model=self.model, max_tokens=600, messages=[{"role": "user", "content": prompt}])
+                text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+            except Exception as e:  # judge failure is reported, never silently passed
+                return CheckResult(name, False, f"judge error: {type(e).__name__}: {e}")
+            score, reason = parse_judge_reply(text)
+            if score is not None:
+                return CheckResult(name, score >= thr, f"score {score:g}/5 (needs {thr:g}): {reason}")
+            # The model sometimes answers without the JSON (seen once in 26 graded turns): ask again.
+            last_error = f"no JSON score in the judge's reply: {text.strip()[:200]!r}"
+        return CheckResult(name, False, f"judge error: {last_error}")
+
+
+def parse_judge_reply(text: str) -> tuple[float | None, str]:
+    """(score, reason) from the judge's reply, or (None, "") when it holds no usable JSON score."""
+    text = text or ""
+    greedy = re.search(r"\{.*\}", text, re.S)
+    candidates = ([greedy.group(0)] if greedy else []) + re.findall(r"\{[^{}]*\}", text, re.S)
+    for cand in candidates:
         try:
-            msg = self._get_client().messages.create(
-                model=self.model, max_tokens=300,
-                messages=[{"role": "user", "content": JUDGE_PROMPT.format(
-                    rubric=rubric, transcript=transcript, agent_description=agent_description or "n/a")}],
-            )
-            text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
-            data = json.loads(re.search(r"\{.*\}", text, re.S).group(0))
+            data = json.loads(cand)
             score = float(data["score"])
-            return CheckResult(name, score >= thr, f"score {score:g}/5 (needs {thr:g}): {data.get('reason', '')}")
-        except Exception as e:  # judge failure is reported, never silently passed
-            return CheckResult(name, False, f"judge error: {e}")
+        except (ValueError, KeyError, TypeError):
+            continue
+        if 1 <= score <= 5:
+            return score, str(data.get("reason", ""))
+    return None, ""
 
 
 def transcript_of(turns) -> str:

@@ -1,6 +1,7 @@
 name: agent-eval
 
 on:
+  push:
   pull_request:
   workflow_dispatch:
 
@@ -11,7 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[all]"                  # pytest, Playwright and the judge SDKs
+      - run: playwright install --with-deps chromium   # for the fake chat page tests of the ui runner
       - run: pytest -q
       - name: Mock demo (expected to fail on its planted bug)
         run: appian-agent-eval run examples/mock_demo.yaml --no-judge || test $? -eq 1

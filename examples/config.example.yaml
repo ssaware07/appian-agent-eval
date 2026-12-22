@@ -35,7 +35,8 @@ ui:
     input: "textarea"
     send: null                          # null = press Enter
     stop: "button:has-text('Stop')"
-    container: "body"                   # narrow to the chat region for cleaner replies
+    container: "[aria-label='Chat messages']"   # the chat's message list (falls back to body)
+    exclude: ["[data-testid='suggested-actions']"]  # suggestion buttons: not part of the reply
     new_chat: null                      # null = reload page for each conversation
 
 # Used by judge checks and `generate`. Pick one provider.

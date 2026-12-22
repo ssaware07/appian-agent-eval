@@ -10,7 +10,7 @@ from typing import Optional
 import typer
 
 from . import __version__
-from .engine import preflight, run_suite
+from .engine import SuiteSetupError, preflight, run_suite
 from .judge import Judge
 from .report import write_all
 from .spec import SpecError, load_config, load_suite
@@ -44,11 +44,19 @@ def run(
     """Run a suite. Exit code: 0 all passed, 1 some failed, 2 setup error."""
     try:
         suite = load_suite(suite_file)
-        cfg = load_config(config)
+        # Only the sections this run needs, so e.g. a ui run does not require the MCP key.
+        cfg = load_config(config, sections=[suite.runner, "judge"])
+        selected = [c for c in suite.cases
+                    if (not case or c.id in case) and (not tag or set(tag) & set(c.tags))]
+        unknown = sorted(set(case) - {c.id for c in suite.cases})
+        if unknown:
+            raise SpecError(f"no case with id {', '.join(unknown)} in {suite_file}")
+        if not selected:
+            raise SpecError("no cases match --case/--tag, so nothing would be tested")
+        warnings = preflight(suite, cfg, allow_writes)
     except SpecError as e:
         typer.secho(f"Setup error: {e}", fg="red", err=True)
         raise typer.Exit(2)
-    warnings = preflight(suite, cfg, allow_writes)
     for w in warnings:
         typer.secho(f"warning: {w}", fg="yellow", err=True)
 
@@ -65,6 +73,9 @@ def run(
         res = asyncio.run(run_suite(suite, _make_runner(suite, cfg), Judge(judge_cfg),
                                     runs_override=runs, only=set(case) or None, tags=set(tag) or None,
                                     warnings=warnings, on_progress=progress))
+    except SuiteSetupError as e:
+        typer.secho(f"Setup error: {e}", fg="red", err=True)
+        raise typer.Exit(2)
     except Exception as e:
         typer.secho(f"Setup error: {type(e).__name__}: {e}", fg="red", err=True)
         raise typer.Exit(2)
@@ -78,6 +89,13 @@ def run(
         if not c.passed:
             typer.secho(f"  - {c.id} ({c.pass_rate:.0%} of runs)", fg="red")
     typer.echo(f"Report: {paths['html']}\nJUnit:  {paths['junit']}")
+    errors = [(c.id, r.run, r.error) for c in res.cases for r in c.runs if r.error]
+    if errors:
+        # The run could not be carried out (page/selector, sign-in, network, timeout): a setup
+        # problem, not a verdict on the agent. Exit 2 so CI does not report it as an agent failure.
+        typer.secho(f"Setup error: {len(errors)} run(s) could not complete, e.g. "
+                    f"{errors[0][0]} run {errors[0][1]}: {errors[0][2].splitlines()[0]}", fg="red", err=True)
+        raise typer.Exit(2)
     raise typer.Exit(0 if res.passed else 1)
 
 
@@ -102,7 +120,9 @@ def discover(
     from .runners.mcp import McpClient
 
     async def go():
-        cfg = load_config(config)["mcp"]
+        cfg = load_config(config, sections=["mcp"]).get("mcp") or {}
+        if "url" not in cfg or "api_key" not in cfg:
+            raise SpecError("config.yaml mcp section needs url and api_key")
         client = McpClient(cfg["url"], {"Authorization": f"Bearer {cfg['api_key']}"})
         try:
             await client.initialize()
@@ -116,7 +136,12 @@ def discover(
                 typer.echo(json.dumps(res, indent=2, default=str))
         finally:
             await client.close()
-    asyncio.run(go())
+    from .runners.mcp import McpError
+    try:
+        asyncio.run(go())
+    except (SpecError, McpError) as e:
+        typer.secho(f"Setup error: {e}", fg="red", err=True)
+        raise typer.Exit(2)
 
 
 @app.command()
@@ -124,7 +149,7 @@ def login(config: Path = typer.Option(..., "--config", "-c")):
     """Open a browser, sign in yourself; the session is saved once the chat page shows (no Enter needed)."""
     from .runners.ui import UiError, interactive_login
     try:
-        path = asyncio.run(interactive_login(load_config(config), on_wait=typer.echo))
+        path = asyncio.run(interactive_login(load_config(config, sections=["ui"]), on_wait=typer.echo))
     except (UiError, SpecError) as e:
         typer.secho(f"Login failed: {e}", fg="red", err=True)
         raise typer.Exit(2)
@@ -146,13 +171,18 @@ def generate(
     """Draft test cases with an LLM. Review them before adding to a suite."""
     from .generate import draft_cases
     try:
-        settings = load_config(config).get("judge", {}) if config else {}
-        text = draft_cases(name, description_file.read_text(encoding="utf-8"), tools, runner, count,
-                           model=model, settings=settings)
+        settings = load_config(config, sections=["judge"]).get("judge", {}) if config else {}
+        try:
+            description = description_file.read_text(encoding="utf-8")
+        except OSError as e:
+            raise SpecError(f"cannot read --description-file {description_file}: {e.strerror or e}") from e
+        text, problems = draft_cases(name, description, tools, runner, count, model=model, settings=settings)
     except (SpecError, RuntimeError) as e:
         typer.secho(f"Setup error: {e}", fg="red", err=True)
         raise typer.Exit(2)
     out.write_text(text + "\n", encoding="utf-8")
+    for p in problems:
+        typer.secho(f"warning: {p}", fg="yellow", err=True)
     typer.secho(f"Drafted cases in {out}. Review and edit before use.", fg="green")
 
 

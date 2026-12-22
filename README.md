@@ -44,28 +44,58 @@ The SAIL CLI could not send messages to the chat component in testing, so it is 
 
 ## Quick start
 
+Needs Python 3.10 or later.
+
 ```bash
+# 0. Get the code and a virtual environment
+git clone https://github.com/ssaware07/appian-agent-eval.git
+cd appian-agent-eval
+python -m venv .venv
+source .venv/bin/activate              # Windows PowerShell: .venv\Scripts\Activate.ps1
+
 pip install -e ".[all]"
 playwright install chromium            # only for the ui runner
 
-# 1. Try it with no Appian environment (a mock agent with a planted bug):
+# 1. Try it with no Appian environment. The mock agent has a planted bug, so this run
+#    FAILS ON PURPOSE: one case fails and the exit code is 1. That shows the tool catching it.
 appian-agent-eval run examples/mock_demo.yaml --no-judge
 
 # 2. Configure your environment
 cp examples/config.example.yaml config.yaml
-export APPIAN_MCP_KEY=...              # service account API key
+export APPIAN_MCP_KEY=...              # service account API key (mcp runner and discover only)
 export ANTHROPIC_API_KEY=...           # only for judge checks and `generate` (or use Bedrock, below)
 
 # 3a. MCP: print the real tool schemas, then fix invoke_args / status_args in config.yaml
 appian-agent-eval discover -c config.yaml --search "your agent"
 
-# 3b. UI: sign in once yourself; the session is saved to .auth/ (never commit it)
-#     as soon as the chat input (ui.selectors.input) appears on ui.url. No keypress needed.
+# 3b. UI: sign in yourself in the browser window that opens; the session is saved to .auth/
+#     (never commit it) as soon as the chat input (ui.selectors.input) appears on ui.url.
 appian-agent-eval login -c config.yaml
 
 # 4. Run
 appian-agent-eval run examples/chat_agent_ui.yaml -c config.yaml
 ```
+
+On Windows PowerShell, set environment variables with `$env:` instead of `export`:
+
+```powershell
+$env:APPIAN_MCP_KEY = "..."
+$env:ANTHROPIC_API_KEY = "..."
+Copy-Item examples\config.example.yaml config.yaml
+```
+
+**No Claude access?** Add `--no-judge`: the rule checks (contains, field, latency, ...) still run and
+`judge` checks are reported as skipped. The judge and `generate` need either an Anthropic API key or
+Amazon Bedrock (see [Judge provider](#judge-provider-anthropic-api-or-amazon-bedrock)). A Claude.ai or
+Claude Code subscription login does not provide an API key, and Google Vertex AI is not supported yet.
+
+**`login` always opens a fresh sign-in.** It does not reuse the saved session, so run it once, then
+again only when a run reports that the saved sign-in has expired.
+
+**Behind a corporate proxy that inspects TLS** (errors like `CERTIFICATE_VERIFY_FAILED`): point Python
+at a CA bundle that includes your company's root certificate, for example
+`export SSL_CERT_FILE=/path/to/ca-bundle.pem` (PowerShell: `$env:SSL_CERT_FILE = "C:\path\ca-bundle.pem"`).
+Your IT team can supply the root certificate.
 
 ### Appian setup
 
@@ -155,6 +185,11 @@ delete, remove, approve, reject, submit, perform, execute, send). The run stops 
 `run` exits **0** when everything passes, **1** when a case fails, **2** on setup errors, and writes
 `junit.xml` that CI systems display as test results. See `.github/workflows/agent-eval.yml`.
 
+Setup errors (exit 2) include: a missing or invalid suite or config file, an unknown check type,
+`--case`/`--tag` that match no case, a message blocked by the safety check, and runs that could not be
+carried out (chat page not found, wrong selector, expired sign-in, network). If the very first
+conversation cannot open, the suite stops at once instead of retrying every run.
+
 ## Commands
 
 | Command | What it does |
@@ -169,6 +204,9 @@ delete, remove, approve, reject, submit, perform, execute, send). The run stops 
 
 - Appian does not document the `appian_invoke_agent` argument names, so they are set in config. Run `discover`.
 - The ui runner depends on the chat component's page structure. If Appian changes it, update `ui.selectors`.
+  The reply text is read from `ui.selectors.container` (default: the "Chat messages" list) without the
+  chat's suggested-action buttons (`ui.selectors.exclude`); their labels are kept per turn as `suggestions`
+  in results.json.
 - `tool_called` works in the ui runner when the chat shows tool steps (for example "Calling <tool> ..."):
   it looks for the names in `agent.tools` in the chat text. If the chat does not show tool steps, turn on
   `debugMode: true` on the chat field (dev only). If you hide tool steps from end users, `tool_called`
@@ -176,6 +214,10 @@ delete, remove, approve, reject, submit, perform, execute, send). The run stops 
 - A chat conversation is one agent run in the Monitor, and costs AI actions per conversation. The spike's
   3-turn chat used 44 AI actions. Budget suites accordingly.
 - The LLM judge is not deterministic. Use rule checks for hard facts and `runs` > 1 for judged cases.
+  If the judge answers without its JSON score, the tool asks once more (`judge.attempts`, default 2).
+- The judge only sees the conversation text. When the chat hides reasoning and tool steps, it cannot see
+  tool output, so a correct "you have no pending items" answer may be scored lower as unverifiable.
+  Write rubrics that accept "says there are none", and use the mcp runner's `field` checks for hard facts.
 
 ## License
 

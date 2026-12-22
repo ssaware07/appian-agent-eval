@@ -22,9 +22,33 @@ DEFAULT_SELECTORS = {
     "input": "textarea",
     "send": None,                                   # None = press Enter
     "stop": "button:has-text('Stop')",
-    "container": "body",
+    # The chat's message list. Falls back to <body> when the page has none, but <body> also holds
+    # the input box and a screen-reader copy of each reply, so set this for your page if it differs.
+    "container": "[aria-label='Chat messages']",
+    # Elements inside the container that are not the agent's words: a!agentChatField's suggested
+    # action buttons. Their labels go to the turn's raw["suggestions"] instead of the reply text.
+    "exclude": ["[data-testid='suggested-actions']"],
     "new_chat": None,                               # None = reload the page for a fresh session
 }
+DEFAULT_READY_TIMEOUT_S = 30                        # wait for the chat input (ui.ready_timeout_s)
+
+# Text of the container without the excluded elements, plus each excluded element's labels.
+_TEXT_JS = """(root, excl) => {
+  let text = root.innerText || "";
+  const removed = [];
+  for (const sel of excl) {
+    for (const el of root.querySelectorAll(sel)) {
+      const t = (el.innerText || "").trim();
+      if (!t) continue;
+      const at = text.lastIndexOf(t);
+      if (at >= 0) text = text.slice(0, at) + text.slice(at + t.length);
+      const buttons = [...el.querySelectorAll("button, a, [role=button]")];
+      const labels = buttons.length ? buttons.map(b => (b.innerText || "").trim()) : t.split("\\n");
+      removed.push(labels.map(x => x.trim()).filter(Boolean));
+    }
+  }
+  return [text, removed];
+}"""
 DEFAULT_WAIT_UNTIL = "domcontentloaded"             # page.goto wait_until (ui.wait_until)
 DEFAULT_LOGIN_TIMEOUT_S = 300                       # how long login waits for the person (ui.login_timeout_s)
 
@@ -76,16 +100,25 @@ class UiRunner(Runner):
             self._loaded = True
         if "/login" in self.page.url.lower() or "signin" in self.page.url.lower():
             raise UiError("saved sign-in has expired. Run: appian-agent-eval login --config <config>")
-        await self.page.wait_for_selector(self.sel["input"], timeout=30_000)
+        ready = float(c.get("ready_timeout_s", DEFAULT_READY_TIMEOUT_S))
+        await self.page.wait_for_selector(self.sel["input"], timeout=ready * 1000)
+
+    async def _chat_parts(self) -> tuple[str, list[list[str]]]:
+        root = await self.page.query_selector(self.sel["container"])
+        if root is None:
+            root = await self.page.query_selector("body")
+        excl = self.sel.get("exclude") or []
+        text, removed = await root.evaluate(_TEXT_JS, [excl] if isinstance(excl, str) else list(excl))
+        return text, removed
 
     async def _chat_text(self) -> str:
-        return await self.page.inner_text(self.sel["container"])
+        return (await self._chat_parts())[0]
 
     async def send(self, message: str) -> TurnResult:
         c = self._cfg()
         timeout_s = float(c.get("timeout_s", 180))
         settle = float(c.get("settle_ms", 3000)) / 1000
-        before = await self._chat_text()
+        before, groups_before = await self._chat_parts()
 
         t0 = time.perf_counter()
         await self.page.fill(self.sel["input"], message)
@@ -113,6 +146,8 @@ class UiRunner(Runner):
 
         new_text = last[len(before):] if last.startswith(before) else last
         reply = new_text.replace(message, "", 1).strip()
+        groups = (await self._chat_parts())[1]
+        suggestions = groups[-1] if len(groups) > len(groups_before) else []   # this turn's buttons only
         known_tools = self.agent.get("tools") or []
         tools = [t for t in known_tools if t in new_text]
 
@@ -123,7 +158,7 @@ class UiRunner(Runner):
             shot = str(d / f"turn-{int(time.time() * 1000)}.png")
             await self.page.screenshot(path=shot, full_page=True)
         return TurnResult(message=message, reply_text=reply, output=None, tool_calls=tools,
-                          latency_s=max(latency, 0.0), raw={"screenshot": shot})
+                          latency_s=max(latency, 0.0), raw={"screenshot": shot, "suggestions": suggestions})
 
 
 async def interactive_login(config: dict, on_wait=print) -> Path:

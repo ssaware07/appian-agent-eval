@@ -6,6 +6,7 @@ import re
 import yaml
 
 from .judge import make_client, model_for
+from .spec import check_problems
 
 GEN_PROMPT = """You write test cases for an Appian AI agent.
 
@@ -27,16 +28,36 @@ Rules:
 - Each case: id (snake_case), description, tags, and either `message` (single turn) or
   `turns` (list of {{message, expect}}) for multi-turn. Use multi-turn only if runner is ui.
   Runner for this suite: {runner}.
-- Each turn's `expect` uses only these checks: contains, not_contains, matches, tool_called,
-  tool_not_called, max_latency_s, judge (a plain-language rubric).
+- `expect` is a LIST; each item is ONE check with ONE key. Use only these checks: contains,
+  not_contains, matches, tool_called, tool_not_called, max_latency_s, judge (a plain-language rubric).
+  There are no other check types (no not_matches, no equals).
 - Prefer a `judge` rubric for meaning, and contains/not_contains for hard facts.
+
+Format (follow exactly):
+cases:
+  - id: example_single_turn
+    description: What this case proves
+    tags: [happy_path]
+    message: "A read-only question"
+    expect:
+      - not_contains: ["internal id"]
+      - judge: "What a good reply must do."
+  - id: example_multi_turn
+    description: Only when the runner is ui
+    tags: [multi_turn]
+    turns:
+      - message: "First question"
+      - message: "Follow-up"
+        expect:
+          - judge: "Uses the context of the first question."
 
 Output only YAML, starting with `cases:`."""
 
 
 def draft_cases(name: str, description: str, tools: list[str], runner: str, count: int,
-                model: str | None = None, settings: dict | None = None) -> str:
-    """settings = the config's judge section (provider, model, aws_region, aws_profile)."""
+                model: str | None = None, settings: dict | None = None) -> tuple[str, list[str]]:
+    """Returns (yaml_text, problems). settings = the config's judge section (provider, model,
+    aws_region, aws_profile). Problems are checks or cases that would not load in a suite."""
     settings = {**(settings or {}), **({"model": model} if model else {})}
     client = make_client(settings, purpose="generate")
     msg = client.messages.create(
@@ -48,5 +69,27 @@ def draft_cases(name: str, description: str, tools: list[str], runner: str, coun
     )
     text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
     text = re.sub(r"^```(yaml)?\s*|\s*```$", "", text.strip())
-    yaml.safe_load(text)  # fail early if the model returned invalid YAML
-    return text
+    return text, draft_problems(text, runner)
+
+
+def draft_problems(text: str, runner: str) -> list[str]:
+    """What would stop the drafted cases from loading in a suite (checked before anyone runs them)."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        return [f"the drafted text is not valid YAML: {e}"]
+    if not isinstance(data, dict) or not isinstance(data.get("cases"), list):
+        return ["the draft has no `cases:` list"]
+    out = []
+    for raw in data["cases"]:
+        if not isinstance(raw, dict):
+            out.append(f"case {raw!r} is not a mapping")
+            continue
+        cid = raw.get("id", "?")
+        out += check_problems(raw.get("expect"), f"case {cid}")
+        for i, t in enumerate(raw.get("turns") or [], 1):
+            if isinstance(t, dict):
+                out += check_problems(t.get("expect"), f"case {cid} turn {i}")
+        if runner == "mcp" and len(raw.get("turns") or []) > 1:
+            out.append(f"case {cid}: multi-turn cases need runner: ui")
+    return out
